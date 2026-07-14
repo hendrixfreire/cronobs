@@ -5,60 +5,245 @@ Servidor HTTP local na porta 8700. Lê jobs.json de todos os profiles em tempo r
 """
 
 import difflib
+import hmac
 import http.server
 import json
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import threading
 import uuid
 import webbrowser
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import urlsplit
 
 HERMES_HOME = Path.home() / ".hermes"
 PROFILES_DIR = HERMES_HOME / "profiles"
 PORT = int(os.environ.get("CRONOBS_PORT", "8700"))
 HOST = os.environ.get("CRONOBS_HOST", "127.0.0.1")
+API_TOKEN = secrets.token_urlsafe(32)
+API_TOKEN_PLACEHOLDER = "__CRONOBS_API_TOKEN__"
+API_TOKEN_HEADER = "X-Cronobs-Token"
+ALLOWED_REQUEST_HOSTS = {"127.0.0.1", "localhost", "::1"}
+PROFILE_LOCKS = {}
+PROFILE_LOCKS_GUARD = threading.Lock()
+OPERATIONS = {}
+OPERATIONS_GUARD = threading.Lock()
+MAX_OPERATIONS = 200
+try:
+    BACKUP_RETENTION_LIMIT = max(1, min(int(os.environ.get("CRONOBS_BACKUP_LIMIT", "100")), 1000))
+except ValueError:
+    BACKUP_RETENTION_LIMIT = 100
+
+
+def get_profile_lock(profile):
+    profile = profile or "default"
+    with PROFILE_LOCKS_GUARD:
+        return PROFILE_LOCKS.setdefault(profile, threading.RLock())
+
+
+@contextmanager
+def profile_locks(*profiles):
+    """Serializa operações por profile e evita deadlock com ordem estável."""
+    names = sorted({profile or "default" for profile in profiles})
+    locks = [get_profile_lock(name) for name in names]
+    for lock in locks:
+        lock.acquire()
+    try:
+        yield
+    finally:
+        for lock in reversed(locks):
+            lock.release()
+
+
+def parse_host_header(value):
+    """Retorna (hostname, port) para um header Host válido."""
+    if not value:
+        return None, None
+    try:
+        parsed = urlsplit(f"//{value}", allow_fragments=False)
+        if parsed.username or parsed.password or parsed.path:
+            return None, None
+        return parsed.hostname, parsed.port
+    except (TypeError, ValueError):
+        return None, None
+
+
+def request_host_allowed(host_header):
+    hostname, _ = parse_host_header(host_header)
+    return hostname in ALLOWED_REQUEST_HOSTS
+
+
+def request_origin_allowed(origin, host_header):
+    """Aceita clientes não-browser ou uma origem HTTP exatamente igual ao Host."""
+    if not origin:
+        return True
+    if origin == "null":
+        return False
+
+    request_hostname, request_port = parse_host_header(host_header)
+    try:
+        parsed = urlsplit(origin)
+        origin_port = parsed.port
+    except (TypeError, ValueError):
+        return False
+
+    if parsed.scheme != "http" or not parsed.hostname:
+        return False
+    if parsed.username or parsed.password or parsed.path not in ("", "/"):
+        return False
+
+    request_port = request_port or 80
+    origin_port = origin_port or 80
+    return parsed.hostname == request_hostname and origin_port == request_port
+
+
+def jobs_file_error(profile, path, error):
+    return {
+        "profile": profile,
+        "path": str(path),
+        "error": str(error),
+        "error_type": type(error).__name__,
+    }
+
+
+def read_profile_jobs(profile, path):
+    """Lê um jobs.json e retorna jobs e erros estruturados sem ocultar falhas."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("raiz do jobs.json precisa ser um objeto")
+        jobs = data.get("jobs")
+        if not isinstance(jobs, list):
+            raise ValueError("campo jobs precisa ser uma lista")
+
+        result = []
+        errors = []
+        for index, job in enumerate(jobs):
+            if not isinstance(job, dict):
+                errors.append(jobs_file_error(profile, path, ValueError(f"job no índice {index} precisa ser um objeto")))
+                continue
+            item = dict(job)
+            item["_profile"] = profile
+            result.append(item)
+        return result, errors
+    except Exception as error:
+        return [], [jobs_file_error(profile, path, error)]
+
+
+def get_all_jobs_report():
+    """Lê todos os profiles e preserva dados saudáveis junto dos erros encontrados."""
+    jobs = []
+    errors = []
+    candidates = [("default", HERMES_HOME / "cron" / "jobs.json")]
+
+    if PROFILES_DIR.exists():
+        candidates.extend(
+            (profile_dir.name, profile_dir / "cron" / "jobs.json")
+            for profile_dir in sorted(PROFILES_DIR.iterdir())
+            if profile_dir.is_dir()
+        )
+
+    for profile, path in candidates:
+        if not path.exists():
+            continue
+        profile_jobs, profile_errors = read_profile_jobs(profile, path)
+        jobs.extend(profile_jobs)
+        errors.extend(profile_errors)
+
+    return {"jobs": jobs, "errors": errors, "partial": bool(errors)}
 
 
 def get_all_jobs():
-    """Lê jobs de todos os profiles disponíveis."""
-    result = []
-
-    # default
-    default_path = HERMES_HOME / "cron" / "jobs.json"
-    if default_path.exists():
-        try:
-            data = json.loads(default_path.read_bytes())
-            for job in data.get("jobs", []):
-                job["_profile"] = "default"
-                result.append(job)
-        except Exception:
-            pass
-
-    # profiles
-    if PROFILES_DIR.exists():
-        for profile_dir in sorted(PROFILES_DIR.iterdir()):
-            if not profile_dir.is_dir():
-                continue
-            jobs_path = profile_dir / "cron" / "jobs.json"
-            if jobs_path.exists():
-                try:
-                    data = json.loads(jobs_path.read_bytes())
-                    for job in data.get("jobs", []):
-                        job["_profile"] = profile_dir.name
-                        result.append(job)
-                except Exception:
-                    pass
-
-    return result
+    """Compatibilidade para consumidores que precisam somente da lista de jobs."""
+    return get_all_jobs_report()["jobs"]
 
 
 
 def now_iso():
     return datetime.now().astimezone().isoformat()
+
+
+def public_operation(operation):
+    return json.loads(json.dumps(operation, ensure_ascii=False))
+
+
+def _prune_operations_locked():
+    if len(OPERATIONS) <= MAX_OPERATIONS:
+        return
+    finished = [
+        operation for operation in OPERATIONS.values()
+        if operation.get("status") in ("completed", "failed")
+    ]
+    finished.sort(key=lambda operation: operation.get("finished_at") or operation.get("created_at") or "")
+    for operation in finished[:max(0, len(OPERATIONS) - MAX_OPERATIONS)]:
+        OPERATIONS.pop(operation["id"], None)
+
+
+def get_operation(operation_id):
+    with OPERATIONS_GUARD:
+        operation = OPERATIONS.get(operation_id)
+        if not operation:
+            raise KeyError(f"operação não encontrada: {operation_id}")
+        return public_operation(operation)
+
+
+def start_background_operation(kind, profile, job_id, runner):
+    operation_id = uuid.uuid4().hex[:16]
+    operation = {
+        "id": operation_id,
+        "kind": kind,
+        "profile": profile or "default",
+        "job_id": job_id,
+        "status": "queued",
+        "created_at": now_iso(),
+        "started_at": None,
+        "finished_at": None,
+        "result": None,
+        "error": None,
+    }
+    with OPERATIONS_GUARD:
+        OPERATIONS[operation_id] = operation
+        _prune_operations_locked()
+
+    def execute():
+        with OPERATIONS_GUARD:
+            current = OPERATIONS[operation_id]
+            current["status"] = "running"
+            current["started_at"] = now_iso()
+        try:
+            result = runner()
+            succeeded = bool(result.get("ok")) if isinstance(result, dict) else True
+            with OPERATIONS_GUARD:
+                current = OPERATIONS[operation_id]
+                current["status"] = "completed" if succeeded else "failed"
+                current["result"] = result
+                current["error"] = None if succeeded else (result.get("stderr") or "operação falhou")
+                current["finished_at"] = now_iso()
+        except Exception as error:
+            with OPERATIONS_GUARD:
+                current = OPERATIONS[operation_id]
+                current["status"] = "failed"
+                current["error"] = str(error)
+                current["finished_at"] = now_iso()
+
+    thread = threading.Thread(target=execute, name=f"cronobs-{kind}-{operation_id}", daemon=True)
+    thread.start()
+    return get_operation(operation_id)
+
+
+def start_job_run(profile, job_id):
+    profile = profile or "default"
+    return start_background_operation(
+        "job_run",
+        profile,
+        job_id,
+        lambda: run_hermes(profile, "cron", "run", job_id),
+    )
 
 
 def profile_jobs_path(profile):
@@ -232,24 +417,141 @@ def diff_jobs(old_job, new_job):
     return "\n".join(difflib.unified_diff(old, new, fromfile="antes", tofile="depois", lineterm=""))
 
 
-def write_jobs_data(profile, data):
-    data["updated_at"] = now_iso()
-    path = profile_jobs_path(profile)
-    path.parent.mkdir(parents=True, exist_ok=True)
+def validate_jobs_document(data, label="jobs.json"):
+    if not isinstance(data, dict):
+        raise ValueError(f"raiz de {label} precisa ser um objeto JSON")
+    if not isinstance(data.get("jobs"), list):
+        raise ValueError(f"campo jobs de {label} precisa ser uma lista")
+    return data
 
+
+def validate_jobs_path(path):
+    data = json.loads(path.read_text(encoding="utf-8"))
+    return validate_jobs_document(data, str(path))
+
+
+def unique_backup_path(path):
     backups_dir = path.parent / "backups"
     backups_dir.mkdir(parents=True, exist_ok=True)
-    backup_path = backups_dir / f"jobs-{datetime.now().strftime('%Y%m%d-%H%M%S')}.json"
-    if path.exists():
-        shutil.copy2(path, backup_path)
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    return backups_dir / f"jobs-{stamp}-{uuid.uuid4().hex[:12]}.json"
 
-    body = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
-    tmp_path = path.with_name(f".{path.name}.tmp")
-    tmp_path.write_text(body, encoding="utf-8")
-    # Valida que o arquivo temporário é JSON antes de substituir.
-    json.loads(tmp_path.read_text(encoding="utf-8"))
-    os.replace(tmp_path, path)
-    return str(backup_path)
+
+def create_jobs_backup(path):
+    if not path.exists():
+        return None
+    backup_path = unique_backup_path(path)
+    shutil.copy2(path, backup_path)
+    validate_jobs_path(backup_path)
+    return backup_path
+
+
+def prune_jobs_backups(path, limit=None):
+    limit = BACKUP_RETENTION_LIMIT if limit is None else max(1, int(limit))
+    backups_dir = path.parent / "backups"
+    if not backups_dir.exists():
+        return []
+    backups = sorted(
+        (item for item in backups_dir.glob("jobs-*.json") if item.is_file()),
+        key=lambda item: (item.stat().st_mtime_ns, item.name),
+        reverse=True,
+    )
+    removed = []
+    for old_backup in backups[limit:]:
+        old_backup.unlink()
+        removed.append(str(old_backup))
+    return removed
+
+
+def stage_jobs_write(path, body, transaction_id):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    staged_path = path.with_name(f".{path.name}.{transaction_id}.tmp")
+    try:
+        staged_path.write_text(body, encoding="utf-8")
+        validate_jobs_path(staged_path)
+        return staged_path
+    except Exception:
+        if staged_path.exists():
+            staged_path.unlink()
+        raise
+
+
+def replace_staged_file(staged_path, final_path):
+    os.replace(staged_path, final_path)
+
+
+def restore_original_file(path, original_body):
+    if original_body is None:
+        if path.exists():
+            path.unlink()
+        return
+    rollback_path = path.with_name(f".{path.name}.{uuid.uuid4().hex}.rollback")
+    try:
+        rollback_path.write_bytes(original_body)
+        os.replace(rollback_path, path)
+        if path.read_bytes() != original_body:
+            raise OSError(f"rollback não preservou o conteúdo original de {path}")
+    finally:
+        if rollback_path.exists():
+            rollback_path.unlink()
+
+
+def write_jobs_transaction(profile_data):
+    """Grava um ou mais profiles e restaura todos os originais em caso de falha."""
+    entries = [(profile or "default", data) for profile, data in profile_data]
+    if not entries:
+        return {}
+    names = [profile for profile, _ in entries]
+    if len(names) != len(set(names)):
+        raise ValueError("uma transação não pode repetir o mesmo profile")
+
+    with profile_locks(*names):
+        transaction_id = uuid.uuid4().hex
+        prepared = []
+        backups = {}
+        replaced = []
+        try:
+            for profile, data in entries:
+                validate_jobs_document(data, f"jobs.json do profile {profile}")
+                data["updated_at"] = now_iso()
+                path = profile_jobs_path(profile)
+                original_body = path.read_bytes() if path.exists() else None
+                backup_path = create_jobs_backup(path)
+                backups[profile] = str(backup_path) if backup_path else None
+                body = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+                staged_path = stage_jobs_write(path, body, transaction_id)
+                prepared.append((profile, path, original_body, staged_path))
+
+            # A ordem recebida é intencional. Em movimentos, o destino vem
+            # primeiro para nunca existir um instante em que o job só foi removido.
+            for profile, path, original_body, staged_path in prepared:
+                replace_staged_file(staged_path, path)
+                replaced.append((path, original_body))
+                validate_jobs_path(path)
+        except Exception as error:
+            rollback_errors = []
+            for path, original_body in reversed(replaced):
+                try:
+                    restore_original_file(path, original_body)
+                except Exception as rollback_error:
+                    rollback_errors.append(f"{path}: {rollback_error}")
+            if rollback_errors:
+                raise RuntimeError(
+                    f"falha na gravação ({error}); rollback incompleto: {'; '.join(rollback_errors)}"
+                ) from error
+            raise
+        finally:
+            for _, path, _, staged_path in prepared:
+                if staged_path.exists():
+                    staged_path.unlink()
+                prune_jobs_backups(path)
+
+        return backups
+
+
+def write_jobs_data(profile, data):
+    profile = profile or "default"
+    return write_jobs_transaction([(profile, data)])[profile]
 
 
 
@@ -314,20 +616,22 @@ def reset_runtime_fields(job):
 def duplicate_job(profile, job_id, target_profile=None, name=None):
     source_profile = profile or "default"
     target_profile = target_profile or source_profile
-    source_data, _ = load_jobs_data(source_profile)
-    _, source_job = find_job(source_data, job_id)
-    target_data, target_path = load_or_empty_jobs_data(target_profile)
-    job = json.loads(json.dumps(source_job, ensure_ascii=False))
-    job["id"] = new_job_id(all_job_ids())
-    job["name"] = (name or f"{source_job.get('name', job_id)} cópia").strip()
-    job["created_at"] = now_iso()
-    reset_runtime_fields(job)
-    target_data.setdefault("jobs", []).append(job)
-    backup = write_jobs_data(target_profile, target_data)
+    with profile_locks("__job_ids__", source_profile, target_profile):
+        source_data, _ = load_jobs_data(source_profile)
+        _, source_job = find_job(source_data, job_id)
+        target_data, target_path = load_or_empty_jobs_data(target_profile)
+        job = json.loads(json.dumps(source_job, ensure_ascii=False))
+        job["id"] = new_job_id(all_job_ids())
+        job["name"] = (name or f"{source_job.get('name', job_id)} cópia").strip()
+        job["created_at"] = now_iso()
+        reset_runtime_fields(job)
+        target_data.setdefault("jobs", []).append(job)
+        backup = write_jobs_data(target_profile, target_data)
     tick = run_hermes(target_profile, "cron", "tick")
-    return {"ok": True, "action": "duplicate", "source_profile": source_profile, "target_profile": target_profile,
-            "source_job_id": job_id, "new_job_id": job["id"], "backup": backup, "tick": tick,
-            "job": job_public_copy(job, target_profile), "path": str(target_path)}
+    result = {"ok": True, "action": "duplicate", "source_profile": source_profile, "target_profile": target_profile,
+              "source_job_id": job_id, "new_job_id": job["id"], "backup": backup, "tick": tick,
+              "job": job_public_copy(job, target_profile), "path": str(target_path)}
+    return operation_result_with_ticks(result, scheduler_tick=tick)
 
 
 def move_job(profile, job_id, target_profile):
@@ -335,33 +639,41 @@ def move_job(profile, job_id, target_profile):
     target_profile = target_profile or "default"
     if source_profile == target_profile:
         raise ValueError("profile de destino precisa ser diferente do profile atual")
-    source_data, source_path = load_jobs_data(source_profile)
-    idx, job = find_job(source_data, job_id)
-    target_data, target_path = load_or_empty_jobs_data(target_profile)
-    if any(existing.get("id") == job_id for existing in target_data.get("jobs", [])):
-        raise ValueError(f"já existe job com id {job_id} no profile {target_profile}")
-    moved_job = json.loads(json.dumps(job, ensure_ascii=False))
-    source_data["jobs"].pop(idx)
-    target_data.setdefault("jobs", []).append(moved_job)
-    source_backup = write_jobs_data(source_profile, source_data)
-    target_backup = write_jobs_data(target_profile, target_data)
+    with profile_locks(source_profile, target_profile):
+        source_data, source_path = load_jobs_data(source_profile)
+        idx, job = find_job(source_data, job_id)
+        target_data, target_path = load_or_empty_jobs_data(target_profile)
+        if any(existing.get("id") == job_id for existing in target_data.get("jobs", [])):
+            raise ValueError(f"já existe job com id {job_id} no profile {target_profile}")
+        moved_job = json.loads(json.dumps(job, ensure_ascii=False))
+        source_data["jobs"].pop(idx)
+        target_data.setdefault("jobs", []).append(moved_job)
+        backups = write_jobs_transaction([
+            (target_profile, target_data),
+            (source_profile, source_data),
+        ])
+        source_backup = backups[source_profile]
+        target_backup = backups[target_profile]
     source_tick = run_hermes(source_profile, "cron", "tick")
     target_tick = run_hermes(target_profile, "cron", "tick")
-    return {"ok": True, "action": "move", "source_profile": source_profile, "target_profile": target_profile,
-            "job_id": job_id, "source_backup": source_backup, "target_backup": target_backup,
-            "source_tick": source_tick, "target_tick": target_tick,
-            "source_path": str(source_path), "target_path": str(target_path), "job": job_public_copy(moved_job, target_profile)}
+    result = {"ok": True, "action": "move", "source_profile": source_profile, "target_profile": target_profile,
+              "job_id": job_id, "source_backup": source_backup, "target_backup": target_backup,
+              "source_tick": source_tick, "target_tick": target_tick,
+              "source_path": str(source_path), "target_path": str(target_path), "job": job_public_copy(moved_job, target_profile)}
+    return operation_result_with_ticks(result, source_scheduler_tick=source_tick, target_scheduler_tick=target_tick)
 
 
 def delete_job(profile, job_id):
     profile = profile or "default"
-    data, path = load_jobs_data(profile)
-    idx, job = find_job(data, job_id)
-    removed = data["jobs"].pop(idx)
-    backup = write_jobs_data(profile, data)
+    with profile_locks(profile):
+        data, path = load_jobs_data(profile)
+        idx, job = find_job(data, job_id)
+        removed = data["jobs"].pop(idx)
+        backup = write_jobs_data(profile, data)
     tick = run_hermes(profile, "cron", "tick")
-    return {"ok": True, "action": "delete", "profile": profile, "job_id": job_id,
-            "backup": backup, "tick": tick, "path": str(path), "removed_job": job_public_copy(removed, profile)}
+    result = {"ok": True, "action": "delete", "profile": profile, "job_id": job_id,
+              "backup": backup, "tick": tick, "path": str(path), "removed_job": job_public_copy(removed, profile)}
+    return operation_result_with_ticks(result, scheduler_tick=tick)
 
 
 def backup_public_item(profile, path):
@@ -386,7 +698,8 @@ def list_backups(profile=None, limit=30):
 
 def safe_backup_path(profile, backup_name):
     profile = profile or "default"
-    if not re.match(r"^jobs-\d{8}-\d{6}\.json$", backup_name or ""):
+    legacy_or_unique = r"^jobs-\d{8}-\d{6}(?:-\d{6}-[0-9a-f]{12})?\.json$"
+    if not re.match(legacy_or_unique, backup_name or ""):
         raise ValueError("nome de backup inválido")
     path = profile_jobs_path(profile).parent / "backups" / backup_name
     if not path.exists() or not path.is_file():
@@ -396,20 +709,17 @@ def safe_backup_path(profile, backup_name):
 
 def restore_backup(profile, backup_name):
     profile = profile or "default"
-    backup_path = safe_backup_path(profile, backup_name)
-    current_data, current_path = load_jobs_data(profile)
-    restore_data = json.loads(backup_path.read_text(encoding="utf-8"))
-    if not isinstance(restore_data, dict) or not isinstance(restore_data.get("jobs"), list):
-        raise ValueError("backup não parece ser um jobs.json válido")
-    pre_restore_backup = write_jobs_data(profile, current_data)
-    body = json.dumps(restore_data, ensure_ascii=False, indent=2) + "\n"
-    tmp_path = current_path.with_name(f".{current_path.name}.restore.tmp")
-    tmp_path.write_text(body, encoding="utf-8")
-    json.loads(tmp_path.read_text(encoding="utf-8"))
-    os.replace(tmp_path, current_path)
+    with profile_locks(profile):
+        backup_path = safe_backup_path(profile, backup_name)
+        _, current_path = load_jobs_data(profile)
+        restore_data = json.loads(backup_path.read_text(encoding="utf-8"))
+        if not isinstance(restore_data, dict) or not isinstance(restore_data.get("jobs"), list):
+            raise ValueError("backup não parece ser um jobs.json válido")
+        pre_restore_backup = write_jobs_data(profile, restore_data)
     tick = run_hermes(profile, "cron", "tick")
-    return {"ok": True, "action": "restore", "profile": profile, "restored_from": str(backup_path),
-            "pre_restore_backup": pre_restore_backup, "tick": tick, "path": str(current_path)}
+    result = {"ok": True, "action": "restore", "profile": profile, "restored_from": str(backup_path),
+              "pre_restore_backup": pre_restore_backup, "tick": tick, "path": str(current_path)}
+    return operation_result_with_ticks(result, scheduler_tick=tick)
 
 
 def hermes_cmd(profile, *args):
@@ -434,6 +744,22 @@ def run_hermes(profile, *args, timeout=45):
         }
     except Exception as e:
         return {"ok": False, "cmd": " ".join(cmd), "stderr": str(e), "returncode": -1}
+
+
+def operation_result_with_ticks(result, **ticks):
+    """Marca sucesso parcial quando o arquivo mudou, mas o scheduler não sincronizou."""
+    warnings = []
+    for name, tick in ticks.items():
+        if tick and not tick.get("ok"):
+            warnings.append({
+                "code": "scheduler_sync_failed",
+                "step": name,
+                "message": tick.get("stderr") or f"Falha em {name}",
+                "returncode": tick.get("returncode"),
+            })
+    result["partial"] = bool(warnings)
+    result["warnings"] = warnings
+    return result
 
 
 SKILLS_CACHE = {}
@@ -483,47 +809,59 @@ def available_skills(profile):
 
 
 def update_job_payload(profile, job_id, payload, commit=False):
-    data, path = load_jobs_data(profile)
-    idx, job = find_job(data, job_id)
-    old_job = dict(job)
-    new_job = json.loads(json.dumps(job, ensure_ascii=False))
-    changed = apply_job_updates(new_job, payload)
-    diff = diff_jobs(old_job, new_job) if changed else ""
+    profile = profile or "default"
+    with profile_locks(profile):
+        data, path = load_jobs_data(profile)
+        idx, job = find_job(data, job_id)
+        old_job = dict(job)
+        new_job = json.loads(json.dumps(job, ensure_ascii=False))
+        changed = apply_job_updates(new_job, payload)
+        diff = diff_jobs(old_job, new_job) if changed else ""
 
-    result = {
-        "ok": True,
-        "profile": profile or "default",
-        "job_id": job_id,
-        "changed": changed,
-        "diff": diff,
-        "path": str(path),
-        "job": job_public_copy(new_job, profile or "default"),
-    }
+        result = {
+            "ok": True,
+            "profile": profile,
+            "job_id": job_id,
+            "changed": changed,
+            "diff": diff,
+            "path": str(path),
+            "job": job_public_copy(new_job, profile),
+        }
+
+        if commit and changed:
+            data["jobs"][idx] = new_job
+            backup = write_jobs_data(profile, data)
+            result["backup"] = backup
 
     if commit and changed:
-        data["jobs"][idx] = new_job
-        backup = write_jobs_data(profile, data)
         tick = run_hermes(profile, "cron", "tick")
-        result.update({"backup": backup, "tick": tick})
+        result["tick"] = tick
+        operation_result_with_ticks(result, scheduler_tick=tick)
+    else:
+        result.update({"partial": False, "warnings": []})
     return result
 
 
 def set_job_status(profile, job_id, action):
-    data, path = load_jobs_data(profile)
-    idx, job = find_job(data, job_id)
-    active = action == "resume"
-    if action not in ("pause", "resume"):
-        raise ValueError("ação inválida")
-    job["enabled"] = active
-    job["state"] = "scheduled" if active else "paused"
-    job["paused_at"] = None if active else now_iso()
-    job["paused_reason"] = None if active else "paused via cronobs dashboard"
-    if not active:
-        job["next_run_at"] = None
-    data["jobs"][idx] = job
-    backup = write_jobs_data(profile, data)
+    profile = profile or "default"
+    with profile_locks(profile):
+        data, path = load_jobs_data(profile)
+        idx, job = find_job(data, job_id)
+        active = action == "resume"
+        if action not in ("pause", "resume"):
+            raise ValueError("ação inválida")
+        job["enabled"] = active
+        job["state"] = "scheduled" if active else "paused"
+        job["paused_at"] = None if active else now_iso()
+        job["paused_reason"] = None if active else "paused via cronobs dashboard"
+        if not active:
+            job["next_run_at"] = None
+        data["jobs"][idx] = job
+        backup = write_jobs_data(profile, data)
     tick = run_hermes(profile, "cron", "tick")
-    return {"ok": True, "profile": profile, "job_id": job_id, "action": action, "backup": backup, "tick": tick, "job": job_public_copy(job, profile)}
+    result = {"ok": True, "profile": profile, "job_id": job_id, "action": action, "backup": backup,
+              "tick": tick, "job": job_public_copy(job, profile)}
+    return operation_result_with_ticks(result, scheduler_tick=tick)
 
 
 HTML = r"""<!DOCTYPE html>
@@ -531,6 +869,7 @@ HTML = r"""<!DOCTYPE html>
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="cronobs-api-token" content="__CRONOBS_API_TOKEN__">
 <title>Cron Observatory · Hermes</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -1358,6 +1697,15 @@ HTML = r"""<!DOCTYPE html>
   .job-action-btn.run:hover { color: var(--success); border-color: var(--success); }
   .job-action-btn.struct:hover { color: var(--warning); border-color: var(--warning); }
   .job-action-btn.delete:hover { color: var(--accent-bright); border-color: var(--accent-bright); background: var(--accent-dim); }
+  .job-action-btn:disabled { opacity: 0.45; cursor: wait; pointer-events: none; }
+  .operation-badge {
+    font-family: 'Space Mono', monospace; font-size: calc(8px * var(--font-scale));
+    letter-spacing: 0.08em; text-transform: uppercase; padding: 3px 7px;
+    border-radius: 2px; border: 1px solid var(--info); color: var(--info);
+    background: var(--info-subtle); white-space: nowrap;
+  }
+  .operation-badge.completed { color: var(--success); border-color: var(--success); background: var(--success-subtle); }
+  .operation-badge.failed { color: var(--accent-bright); border-color: var(--accent); background: var(--accent-dim); }
 
   .backup-list { display: flex; flex-direction: column; gap: 8px; }
   .backup-item {
@@ -1473,6 +1821,27 @@ HTML = r"""<!DOCTYPE html>
     box-shadow: 0 12px 40px rgba(0,0,0,0.35);
   }
   .toast.open { display: block; }
+
+  .error-banner {
+    display: none; margin-bottom: 14px; padding: 12px 14px;
+    border: 1px solid var(--accent); border-radius: 6px;
+    background: var(--accent-dim); color: var(--text-primary);
+  }
+  .error-banner.open { display: block; }
+  .error-banner-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+  .error-banner-title { font-weight: 700; color: var(--accent-bright); }
+  .error-banner-details {
+    margin: 8px 0 0; padding-left: 18px;
+    font-family: 'Space Mono', monospace; font-size: calc(10px * var(--font-scale));
+    color: var(--text-secondary); line-height: 1.5; overflow-wrap: anywhere;
+  }
+  .error-banner-actions { display: flex; gap: 6px; flex-shrink: 0; }
+  .error-banner-btn {
+    border: 1px solid var(--border-visible); border-radius: 4px; padding: 5px 8px;
+    background: transparent; color: var(--text-secondary); cursor: pointer;
+    font-family: 'Space Mono', monospace; font-size: calc(9px * var(--font-scale)); text-transform: uppercase;
+  }
+  .error-banner-btn:hover { color: var(--text-primary); border-color: var(--accent); }
 
   /* ── EMPTY ── */
   #empty-state { display: none; padding: 64px 0; text-align: center; }
@@ -1645,6 +2014,18 @@ HTML = r"""<!DOCTYPE html>
 </div>
 
 <main>
+  <section id="error-banner" class="error-banner" role="alert" aria-live="assertive">
+    <div class="error-banner-head">
+      <div>
+        <div id="error-banner-title" class="error-banner-title">Falha ao atualizar o dashboard</div>
+        <ul id="error-banner-details" class="error-banner-details"></ul>
+      </div>
+      <div class="error-banner-actions">
+        <button class="error-banner-btn" onclick="manualRefresh()">Tentar novamente</button>
+        <button class="error-banner-btn" onclick="dismissPersistentIssues()">Fechar</button>
+      </div>
+    </div>
+  </section>
   <div id="loading">Carregando...</div>
   <div id="grid" style="display:none"></div>
   <div id="empty-state"><p>Nenhum job encontrado</p></div>
@@ -1812,6 +2193,7 @@ HTML = r"""<!DOCTYPE html>
 
 <script>
 // ── STATE ─────────────────────────────────────────────────────────────────
+const API_TOKEN = document.querySelector('meta[name="cronobs-api-token"]')?.content || '';
 let allJobs = [];
 let availableProfiles = [];
 let currentStatusFilter = 'active';
@@ -1837,6 +2219,8 @@ let profileSkillsCache = new Map();
 let selectedEditSkills = new Set();
 let currentSkillOptions = [];
 let currentSkillProfile = 'default';
+let persistentIssues = new Map();
+let activeJobOperations = new Map();
 const FONT_MIN = 0.8;
 const FONT_MAX = 1.8;
 const FONT_STEP = 0.1;
@@ -2441,6 +2825,15 @@ function syncProfileButtons() {
   });
 }
 
+function operationStatusLabel(status) {
+  return {
+    queued: 'na fila',
+    running: 'executando',
+    completed: 'concluído',
+    failed: 'falhou'
+  }[status] || status;
+}
+
 // ── CARD ─────────────────────────────────────────────────────────────────
 function buildCard(job) {
   const isActive = job.state === 'scheduled' && job.enabled;
@@ -2456,6 +2849,8 @@ function buildCard(job) {
   const hasChain = !!(job.context_from?.length > 0);
   const profile = job._profile || 'default';
   const jobKey = job.id || `${profile}:${job.name}`;
+  const operation = activeJobOperations.get(jobKeyOf(profile, job.id));
+  const operationActive = operation && ['queued', 'running'].includes(operation.status);
   const collapsed = collapsedJobs.has(jobKey);
 
   const lastStatusEl = job.last_status === 'ok'
@@ -2515,6 +2910,7 @@ function buildCard(job) {
         </div>
         <div class="card-header-actions">
           <div class="card-top-metrics">
+            ${operation ? `<div class="operation-badge ${operation.status}">${operationStatusLabel(operation.status)}</div>` : ''}
             <div class="status-badge ${isActive ? 'active' : 'paused'}">${isActive ? t('ca') : t('cp')}</div>
             <div class="executions-top">
               <div class="executions-top-number">${executions}</div>
@@ -2561,7 +2957,7 @@ function buildCard(job) {
         <div class="job-actions">
           <button class="job-action-btn edit" onclick="openEditModal(event, '${escapeJs(profile)}', '${escapeJs(job.id)}')">${t('ce0')}</button>
           <button class="job-action-btn ${isActive ? 'danger' : ''}" onclick="toggleJobStatus(event, '${escapeJs(profile)}', '${escapeJs(job.id)}', '${isActive ? 'pause' : 'resume'}')">${isActive ? t('ce1') : t('ce2')}</button>
-          <button class="job-action-btn run" onclick="runJobNow(event, '${escapeJs(profile)}', '${escapeJs(job.id)}')">${t('ce3')}</button>
+          <button class="job-action-btn run" ${operationActive ? 'disabled' : ''} onclick="runJobNow(event, '${escapeJs(profile)}', '${escapeJs(job.id)}')">${operationActive ? operationStatusLabel(operation.status) : t('ce3')}</button>
           <button class="job-action-btn struct" onclick="duplicateJob(event, '${escapeJs(profile)}', '${escapeJs(job.id)}')">${t('ce4')}</button>
           <button class="job-action-btn struct" onclick="moveJob(event, '${escapeJs(profile)}', '${escapeJs(job.id)}')">${t('ce5')}</button>
           <button class="job-action-btn delete" onclick="deleteJob(event, '${escapeJs(profile)}', '${escapeJs(job.id)}')">${t('ce6')}</button>
@@ -2826,8 +3222,8 @@ async function handleKanbanDrop(ev, targetValue, targetLabel) {
     job._profile = edit.target_profile;
     render();
     try {
-      await apiPost('/api/job/move', { profile: edit.profile, id: edit.id, target_profile: edit.target_profile });
-      showToast(`Movido para ${edit.target_profile}`);
+      const data = await apiPost('/api/job/move', { profile: edit.profile, id: edit.id, target_profile: edit.target_profile });
+      reportOperationResult(data, `Movido para ${edit.target_profile}`);
       await fetchJobs();
     } catch (e) {
       // Rollback local
@@ -2907,27 +3303,50 @@ function updateKanbanSaveBar() {
   bar.classList.toggle('open', count > 0);
 }
 
+function kanbanEditLabel(edit) {
+  return `${edit.profile || 'default'}/${edit.id} (${edit.type})`;
+}
+
 async function saveKanbanEdits() {
   if (!pendingKanbanEdits.size) return;
   openConfirmModal(
     `Salvar ${pendingKanbanEdits.size} alteração(ões) no kanban?`,
     t('ts1'),
     async () => {
-      const edits = [...pendingKanbanEdits.values()];
-      try {
-        for (const edit of edits) {
-          if (edit.type === 'move') await apiPost('/api/job/move', { profile: edit.profile, id: edit.id, target_profile: edit.target_profile });
-          if (edit.type === 'status') await apiPost('/api/job/status', { profile: edit.profile, id: edit.id, action: edit.action });
-          if (edit.type === 'update') await apiPost('/api/job/update', edit);
+      const edits = [...pendingKanbanEdits.entries()];
+      const warnings = [];
+      const applied = [];
+      const failed = [];
+      for (const [key, edit] of edits) {
+        try {
+          let data = null;
+          if (edit.type === 'move') data = await apiPost('/api/job/move', { profile: edit.profile, id: edit.id, target_profile: edit.target_profile });
+          if (edit.type === 'status') data = await apiPost('/api/job/status', { profile: edit.profile, id: edit.id, action: edit.action });
+          if (edit.type === 'update') data = await apiPost('/api/job/update', edit);
+          warnings.push(...operationWarningLines(data));
+          applied.push(kanbanEditLabel(edit));
+          if (pendingKanbanEdits.get(key) === edit) pendingKanbanEdits.delete(key);
+        } catch (error) {
+          failed.push(`${kanbanEditLabel(edit)}: ${error.message}`);
         }
-        pendingKanbanEdits.clear();
-        updateKanbanSaveBar();
-        showToast(t('tk'));
-        await fetchJobs();
-      } catch(e) {
-        showToast(e.message);
-        await fetchJobs();
       }
+
+      updateKanbanSaveBar();
+      if (failed.length) {
+        setPersistentIssue(
+          'kanban-batch',
+          `Lote parcial: ${applied.length} aplicada(s), ${failed.length} não aplicada(s)`,
+          [
+            ...applied.map(label => `Aplicada: ${label}`),
+            ...failed.map(label => `Não aplicada: ${label}`),
+          ]
+        );
+        showToast(`Lote parcial: ${failed.length} alteração(ões) ainda pendente(s)`);
+      } else {
+        clearPersistentIssue('kanban-batch');
+        reportOperationResult({ partial: warnings.length > 0, warnings: warnings.map(message => ({ message })) }, t('tk'));
+      }
+      await fetchJobs();
     }
   );
 }
@@ -2983,6 +3402,8 @@ function renderListCell(job, key) {
   const isActive = job.state === 'scheduled' && job.enabled;
   const deliver = parseDeliver(job.deliver);
   const profile = job._profile || 'default';
+  const operation = activeJobOperations.get(jobKeyOf(profile, job.id));
+  const operationActive = operation && ['queued', 'running'].includes(operation.status);
   if (key === 'name') return `<td><span class="table-name">${escapeHtml(job.name)}</span>${promptIcon(job)}</td>`;
   if (key === 'profile') return `<td><span class="card-profile-tag" style="${profileStyle(profile)}">${profile}</span></td>`;
   if (key === 'status') return `<td><span class="status-badge ${isActive ? 'active' : 'paused'}">${isActive ? t('ca') : t('cp')}</span></td>`;
@@ -2995,7 +3416,7 @@ function renderListCell(job, key) {
     <div class="job-actions">
       <button class="job-action-btn edit" onclick="openEditModal(event, '${escapeJs(profile)}', '${escapeJs(job.id)}')">Editar</button>
       <button class="job-action-btn ${isActive ? 'danger' : ''}" onclick="toggleJobStatus(event, '${escapeJs(profile)}', '${escapeJs(job.id)}', '${isActive ? 'pause' : 'resume'}')">${isActive ? 'Pausar' : 'Ativar'}</button>
-      <button class="job-action-btn run" onclick="runJobNow(event, '${escapeJs(profile)}', '${escapeJs(job.id)}')">Rodar</button>
+      <button class="job-action-btn run" ${operationActive ? 'disabled' : ''} onclick="runJobNow(event, '${escapeJs(profile)}', '${escapeJs(job.id)}')">${operationActive ? operationStatusLabel(operation.status) : 'Rodar'}</button>
     </div>
   </td>`;
   return '<td>—</td>';
@@ -3079,14 +3500,84 @@ function updateCountdowns() {
   });
 }
 
+function renderPersistentIssues() {
+  const banner = document.getElementById('error-banner');
+  const title = document.getElementById('error-banner-title');
+  const details = document.getElementById('error-banner-details');
+  if (!banner || !title || !details) return;
+
+  if (!persistentIssues.size) {
+    banner.classList.remove('open');
+    details.replaceChildren();
+    return;
+  }
+
+  const issues = [...persistentIssues.values()];
+  title.textContent = issues.length === 1 ? issues[0].title : `${issues.length} problemas precisam de atenção`;
+  const lines = issues.flatMap(issue => issue.details?.length ? issue.details : [issue.title]);
+  details.replaceChildren(...lines.map(line => {
+    const item = document.createElement('li');
+    item.textContent = line;
+    return item;
+  }));
+  banner.classList.add('open');
+}
+
+function setPersistentIssue(key, title, details = []) {
+  persistentIssues.set(key, { title, details: details.filter(Boolean) });
+  renderPersistentIssues();
+}
+
+function clearPersistentIssue(key) {
+  persistentIssues.delete(key);
+  renderPersistentIssues();
+}
+
+function dismissPersistentIssues() {
+  persistentIssues.clear();
+  renderPersistentIssues();
+}
+
+async function readJsonResponse(res) {
+  const data = await res.json().catch(() => null);
+  if (!data) throw new Error(`Resposta inválida do servidor (HTTP ${res.status})`);
+  if (!res.ok || data.ok === false) throw new Error(data.error || `Erro HTTP ${res.status}`);
+  return data;
+}
+
+function operationWarningLines(data) {
+  return (data?.warnings || []).map(warning => {
+    const step = warning.step ? `${warning.step}: ` : '';
+    return `${step}${warning.message || warning.code || 'falha desconhecida'}`;
+  });
+}
+
+function reportOperationResult(data, successMessage) {
+  const warnings = operationWarningLines(data);
+  if (data?.partial || warnings.length) {
+    setPersistentIssue(
+      'operation',
+      'Alteração salva, mas o scheduler não sincronizou completamente',
+      warnings
+    );
+    showToast('Alteração salva com alerta');
+    return false;
+  }
+  clearPersistentIssue('operation');
+  showToast(successMessage);
+  return true;
+}
+
 // ── FETCH ─────────────────────────────────────────────────────────────────
 async function fetchProfiles() {
   try {
     const res = await fetch('/api/profiles');
-    const data = await res.json();
+    const data = await readJsonResponse(res);
     availableProfiles = (data.profiles || []).map(p => p.name);
+    clearPersistentIssue('profiles-request');
   } catch (e) {
     availableProfiles = [...new Set(allJobs.map(j => j._profile || 'default'))];
+    setPersistentIssue('profiles-request', 'Falha ao carregar profiles', [e.message]);
   }
 }
 
@@ -3100,8 +3591,18 @@ async function fetchJobs() {
   bar.style.width = '40%';
   try {
     const res = await fetch('/api/jobs');
-    const data = await res.json();
+    const data = await readJsonResponse(res);
     allJobs = data.jobs || [];
+    clearPersistentIssue('jobs-request');
+    if (data.errors?.length) {
+      setPersistentIssue(
+        'jobs-files',
+        'Alguns arquivos de jobs não puderam ser carregados',
+        data.errors.map(error => `${error.profile}: ${error.error} (${error.path})`)
+      );
+    } else {
+      clearPersistentIssue('jobs-files');
+    }
     applyPendingEditsToAllJobs();
     lastFetchAt = new Date();
     updateLastUpdateLabel();
@@ -3117,7 +3618,9 @@ async function fetchJobs() {
     document.getElementById('refresh-label').textContent = 'ao vivo · 30s';
   } catch(e) {
     bar.style.width = '0%';
-    document.getElementById('refresh-label').textContent = 'connection error';
+    document.getElementById('loading').style.display = 'none';
+    document.getElementById('refresh-label').textContent = 'erro de conexão';
+    setPersistentIssue('jobs-request', 'Falha ao atualizar os jobs', [e.message]);
     console.error(e);
   }
 }
@@ -3132,15 +3635,23 @@ function showToast(message) {
   el._timer = setTimeout(() => el.classList.remove('open'), 3200);
 }
 
-async function apiPost(path, payload) {
-  const res = await fetch(path, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload || {})
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok || data.ok === false) throw new Error(data.error || `Erro HTTP ${res.status}`);
-  return data;
+async function apiPost(path, payload, { reportError = true } = {}) {
+  try {
+    const res = await fetch(path, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Cronobs-Token': API_TOKEN
+      },
+      body: JSON.stringify(payload || {})
+    });
+    const data = await readJsonResponse(res);
+    if (reportError) clearPersistentIssue('operation-request');
+    return data;
+  } catch (e) {
+    if (reportError) setPersistentIssue('operation-request', 'Falha na operação administrativa', [e.message]);
+    throw e;
+  }
 }
 
 async function fetchSkillsForProfile(profile) {
@@ -3148,8 +3659,7 @@ async function fetchSkillsForProfile(profile) {
   currentSkillProfile = profile;
   if (profileSkillsCache.has(profile)) return profileSkillsCache.get(profile);
   const res = await fetch(`/api/skills?profile=${encodeURIComponent(profile)}`);
-  const data = await res.json();
-  if (!res.ok || data.ok === false) throw new Error(data.error || `Erro HTTP ${res.status}`);
+  const data = await readJsonResponse(res);
   profileSkillsCache.set(profile, data.skills || []);
   return data.skills || [];
 }
@@ -3317,7 +3827,7 @@ function editPayload() {
 
 async function previewEdit() {
   try {
-    const data = await apiPost('/api/job/preview', editPayload());
+    const data = await apiPost('/api/job/preview', editPayload(), { reportError: false });
     const box = document.getElementById('edit-diff');
     box.textContent = data.changed ? data.diff : t('sc');
     box.classList.add('open');
@@ -3333,7 +3843,7 @@ async function previewEdit() {
 async function saveEdit() {
   if (!editingJob) return;
   try {
-    const preview = await apiPost('/api/job/preview', editPayload());
+    const preview = await apiPost('/api/job/preview', editPayload(), { reportError: false });
     const box = document.getElementById('edit-diff');
     box.textContent = preview.changed ? preview.diff : t('sc');
     box.classList.add('open');
@@ -3343,7 +3853,7 @@ async function saveEdit() {
       t('ts1'),
       async () => {
         const data = await apiPost('/api/job/update', editPayload());
-        showToast(`Salvo. Backup: ${data.backup ? data.backup.split('/').slice(-2).join('/') : 'ok'}`);
+        reportOperationResult(data, `Salvo. Backup: ${data.backup ? data.backup.split('/').slice(-2).join('/') : 'ok'}`);
         closeEditModal();
         await fetchJobs();
       }
@@ -3356,10 +3866,52 @@ async function saveEdit() {
 async function toggleJobStatus(event, profile, jobId, action) {
   event?.stopPropagation();
   try {
-    await apiPost('/api/job/status', { profile, id: jobId, action });
-    showToast(action === 'pause' ? t('tp') : t('tr'));
+    const data = await apiPost('/api/job/status', { profile, id: jobId, action });
+    reportOperationResult(data, action === 'pause' ? t('tp') : t('tr'));
     await fetchJobs();
   } catch (e) { showToast(e.message); }
+}
+
+function trackJobOperation(operation) {
+  const key = jobKeyOf(operation.profile, operation.job_id);
+  activeJobOperations.set(key, operation);
+  render();
+  pollJobOperation(operation.id, key);
+}
+
+async function pollJobOperation(operationId, key) {
+  try {
+    const res = await fetch(`/api/operations/${encodeURIComponent(operationId)}`);
+    const data = await readJsonResponse(res);
+    const operation = data.operation;
+    activeJobOperations.set(key, operation);
+    render();
+
+    if (operation.status === 'queued' || operation.status === 'running') {
+      setTimeout(() => pollJobOperation(operationId, key), 1000);
+      return;
+    }
+
+    if (operation.status === 'completed') {
+      clearPersistentIssue('operation');
+      clearPersistentIssue('operation-poll');
+      showToast('Job executado com sucesso');
+      await fetchJobs();
+    } else {
+      const message = operation.error || operation.result?.stderr || 'A execução falhou sem detalhes.';
+      setPersistentIssue('operation', 'Falha ao executar o job', [message]);
+      showToast('Falha ao executar o job');
+    }
+
+    setTimeout(() => {
+      activeJobOperations.delete(key);
+      render();
+    }, 5000);
+  } catch (e) {
+    setPersistentIssue('operation-poll', 'Falha ao acompanhar a execução', [e.message]);
+    activeJobOperations.delete(key);
+    render();
+  }
 }
 
 async function runJobNow(event, profile, jobId) {
@@ -3370,8 +3922,8 @@ async function runJobNow(event, profile, jobId) {
     async () => {
       try {
         const data = await apiPost('/api/job/run', { profile, id: jobId });
-        showToast(data.run?.ok ? t('tr0') : `Falha ao rodar: ${data.run?.stderr || 'erro'}`);
-        await fetchJobs();
+        trackJobOperation(data.operation);
+        showToast('Job enviado para a fila de execução');
       } catch (e) { showToast(e.message); }
     }
   );
@@ -3391,7 +3943,7 @@ async function duplicateJob(event, profile, jobId) {
     async () => {
       try {
         const data = await apiPost('/api/job/duplicate', { profile, id: jobId, target_profile: target.trim(), name: name.trim() });
-        showToast(`Job duplicado: ${data.new_job_id}`);
+        reportOperationResult(data, `Job duplicado: ${data.new_job_id}`);
         await fetchJobs();
       } catch (e) { showToast(e.message); }
     }
@@ -3409,8 +3961,8 @@ async function moveJob(event, profile, jobId) {
     t('tg'),
     async () => {
       try {
-        await apiPost('/api/job/move', { profile, id: jobId, target_profile: target.trim() });
-        showToast(`Job movido para ${target.trim()}`);
+        const data = await apiPost('/api/job/move', { profile, id: jobId, target_profile: target.trim() });
+        reportOperationResult(data, `Job movido para ${target.trim()}`);
         await fetchJobs();
       } catch (e) { showToast(e.message); }
     }
@@ -3465,8 +4017,8 @@ async function confirmDeleteJob() {
   pendingDeleteJob = null;
   closeDeleteConfirmModal();
   try {
-    await apiPost('/api/job/delete', { profile, id: jobId });
-    showToast(t('td0'));
+    const data = await apiPost('/api/job/delete', { profile, id: jobId });
+    reportOperationResult(data, t('td0'));
     await fetchJobs();
   } catch (e) { showToast(e.message); }
 }
@@ -3492,7 +4044,7 @@ async function loadBackups() {
   list.innerHTML = '<div class="modal-help">Carregando backups...</div>';
   try {
     const res = await fetch(`/api/backups?profile=${encodeURIComponent(profile)}&limit=50`);
-    const data = await res.json();
+    const data = await readJsonResponse(res);
     const backups = data.backups || [];
     if (!backups.length) {
       list.innerHTML = '<div class="modal-help">Nenhum backup encontrado para este profile.</div>';
@@ -3519,8 +4071,8 @@ async function restoreBackup(profile, backup) {
       const typed = prompt('Digite RESTAURAR para confirmar rollback do profile inteiro.');
       if (typed !== 'RESTAURAR') return showToast('Rollback cancelado');
       try {
-        await apiPost('/api/backup/restore', { profile, backup });
-        showToast(t('tb'));
+        const data = await apiPost('/api/backup/restore', { profile, backup });
+        reportOperationResult(data, t('tb'));
         closeRollbackModal();
         await fetchJobs();
       } catch (e) {
@@ -3609,6 +4161,8 @@ updateClock();
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
+        if not self._validate_request():
+            return
         if self.path in ("/", "/index.html"):
             self._html()
         elif self.path == "/api/jobs":
@@ -3619,17 +4173,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._skills()
         elif self.path.startswith("/api/backups"):
             self._backups()
+        elif self.path.startswith("/api/operations/"):
+            self._operation()
         else:
             self._json({"ok": False, "error": "not found"}, status=404)
 
     def do_OPTIONS(self):
+        if not self._validate_request(check_origin=True):
+            return
         self.send_response(204)
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Allow", "GET, POST, OPTIONS")
+        self.send_header("Cache-Control", "no-store")
         self.end_headers()
 
     def do_POST(self):
+        if not self._validate_request(check_origin=True, require_token=True):
+            return
         try:
             payload = self._read_json()
             profile = payload.get("profile") or "default"
@@ -3645,9 +4204,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             elif self.path == "/api/job/status":
                 self._json(set_job_status(profile, job_id, payload.get("action")))
             elif self.path == "/api/job/run":
-                run = run_hermes(profile, "cron", "run", job_id)
-                # API ok=true significa que o endpoint respondeu; run.ok indica se o CLI aceitou.
-                self._json({"ok": True, "profile": profile, "job_id": job_id, "run": run})
+                operation = start_job_run(profile, job_id)
+                self._json({"ok": True, "operation": operation}, status=202)
             elif self.path == "/api/job/duplicate":
                 self._json(duplicate_job(profile, job_id, payload.get("target_profile"), payload.get("name")))
             elif self.path == "/api/job/move":
@@ -3666,27 +4224,49 @@ class Handler(http.server.BaseHTTPRequestHandler):
         raw = self.rfile.read(length) if length else b"{}"
         return json.loads(raw.decode("utf-8") or "{}")
 
+    def _validate_request(self, *, check_origin=False, require_token=False):
+        host_header = self.headers.get("Host")
+        if not request_host_allowed(host_header):
+            self._json({"ok": False, "error": "Host não permitido"}, status=421)
+            return False
+
+        if check_origin and not request_origin_allowed(self.headers.get("Origin"), host_header):
+            self._json({"ok": False, "error": "Origin não permitida"}, status=403)
+            return False
+
+        if require_token:
+            supplied_token = self.headers.get(API_TOKEN_HEADER, "")
+            if not supplied_token or not hmac.compare_digest(supplied_token, API_TOKEN):
+                self._json({"ok": False, "error": "Token administrativo inválido"}, status=403)
+                return False
+
+        return True
+
     def _json(self, payload, status=200):
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
 
     def _html(self):
-        body = HTML.encode("utf-8")
+        page = HTML.replace(API_TOKEN_PLACEHOLDER, API_TOKEN)
+        body = page.encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
 
     def _jobs(self):
         try:
-            jobs = get_all_jobs()
-            self._json({"jobs": jobs})
+            report = get_all_jobs_report()
+            self._json({"ok": True, **report})
         except Exception as e:
             self._json({"ok": False, "error": str(e)}, status=500)
 
@@ -3715,7 +4295,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except Exception as e:
             self._json({"ok": False, "error": str(e)}, status=500)
 
+    def _operation(self):
+        operation_id = self.path.split("/api/operations/", 1)[1].split("?", 1)[0]
+        try:
+            self._json({"ok": True, "operation": get_operation(operation_id)})
+        except KeyError as e:
+            self._json({"ok": False, "error": str(e)}, status=404)
+
     def log_message(self, format, *args): pass  # noqa: silence request logs
+
+
+class CronobsHTTPServer(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
 
 
 def _kill_port(port):
@@ -3738,7 +4330,7 @@ if __name__ == "__main__":
     url = f"http://{HOST}:{PORT}"
 
     # Write PID file for plugin lifecycle management
-    pid_file = Path.home() / ".hermes" / "cronobs.pid"
+    pid_file = Path(__file__).resolve().parent / "cronobs.pid"
     pid_file.write_text(str(os.getpid()))
 
     print(f"cronobs ● {url}")
@@ -3748,7 +4340,7 @@ if __name__ == "__main__":
     if not os.environ.get("CRONOBS_NO_BROWSER"):
         threading.Timer(0.6, lambda: webbrowser.open(url)).start()
 
-    server = http.server.HTTPServer((HOST, PORT), Handler)
+    server = CronobsHTTPServer((HOST, PORT), Handler)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
