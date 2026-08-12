@@ -1,0 +1,409 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="cronobs-api-token" content="__CRONOBS_API_TOKEN__">
+<meta name="cronobs-config" content="__CRONOBS_CONFIG__">
+<title>Cron Observatory · Hermes</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Doto:wght@400;700&family=Space+Grotesk:wght@300;400;500;600;700&family=Space+Mono:wght@400;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/static/dashboard.css">
+</head>
+<body>
+
+<div id="progress-bar"></div>
+
+<!-- NEXT JOB BANNER -->
+<div id="next-banner">
+  <div class="next-left">
+    <span class="next-label" id="next-label">↗ Próximo</span>
+    <div class="next-divider-v"></div>
+    <div class="next-timer-wrap">
+      <div class="next-timer-bar" id="next-timer-bar" role="presentation"></div>
+    </div>
+    <div class="next-countdown" id="next-countdown" aria-live="polite">—</div>
+    <div class="next-info">
+      <div class="next-job-name-row">
+        <button type="button" class="next-job-name" id="next-name" onclick="openNextBannerJob()">carregando...</button>
+        <div class="next-profile-tag-inline" id="next-profile-tag" style="display:none">—</div>
+      </div>
+      <div class="next-job-meta">
+        <span id="next-schedule">—</span>
+        <span id="next-deliver">—</span>
+        <span id="next-exact" class="next-exact"></span>
+        <span id="next-tz" class="next-tz"></span>
+      </div>
+    </div>
+  </div>
+  <div class="next-meta">
+    <div id="clock">—</div>
+    <div class="last-update" id="last-update">atualizado: —</div>
+    <div class="refresh-indicator">
+      <div class="refresh-dot"></div>
+      <span id="refresh-label">ao vivo</span>
+    </div>
+    <button class="sync-btn" id="sync-btn" onclick="manualRefresh()" aria-label="Atualizar agora">
+      <span class="sync-icon">↻</span>
+      <span>agora</span>
+    </button>
+    <button class="header-backup-btn" onclick="openRollbackModal()"><span id="backup-btn-lbl">Backups</span></button>
+    <div class="prefs" id="prefs">
+      <button type="button" class="prefs-trigger" id="prefs-trigger" aria-haspopup="true"
+              aria-expanded="false" aria-controls="prefs-menu" onclick="togglePrefsMenu(event)">
+        <span aria-hidden="true">⚙</span><span id="prefs-label">Preferências</span>
+      </button>
+      <div class="prefs-menu" id="prefs-menu" role="group" aria-labelledby="prefs-label">
+        <div class="prefs-row">
+          <span class="prefs-row-label" id="prefs-lang-lbl">Idioma</span>
+          <div class="lang-picker" id="lang-picker"></div>
+        </div>
+        <div class="prefs-row">
+          <span class="prefs-row-label" id="prefs-theme-lbl">Tema</span>
+          <button class="theme-toggle" id="theme-toggle" onclick="toggleTheme()" aria-pressed="false">
+            <span class="theme-icon" id="theme-icon">☀</span>
+            <span id="theme-label">claro</span>
+          </button>
+        </div>
+        <div class="prefs-row">
+          <span class="prefs-row-label" id="prefs-font-lbl">Fonte</span>
+          <div class="font-controls">
+            <button class="font-btn" id="font-dec" onclick="decreaseFont()" title="Diminuir fonte" aria-label="Diminuir fonte">A-</button>
+            <span class="font-label" id="font-label">100%</span>
+            <button class="font-btn" id="font-inc" onclick="increaseFont()" title="Aumentar fonte" aria-label="Aumentar fonte">A+</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<header>
+  <div class="header-top">
+    <div class="brand">
+      <h1>Cron Observatory</h1>
+      <span class="brand-sub">Hermes Agent</span>
+    </div>
+  </div>
+
+  <div class="stats-row">
+    <div class="stat-block">
+      <div class="stat-value" id="stat-total">—</div>
+      <div class="stat-label" id="stat-total-lbl">jobs totais</div>
+    </div>
+    <div class="stat-block">
+      <div class="stat-value success" id="stat-active">—</div>
+      <div class="stat-label" id="stat-active-lbl">ativos</div>
+    </div>
+    <div class="stat-block">
+      <div class="stat-value accent" id="stat-paused">—</div>
+      <div class="stat-label" id="stat-paused-lbl">pausados</div>
+    </div>
+    <button type="button" class="stat-block stat-action" id="stat-attention-block"
+            onclick="focusAttention()" aria-describedby="stat-attention-lbl">
+      <div class="stat-value danger" id="stat-attention">—</div>
+      <div class="stat-label" id="stat-attention-lbl">requer atenção</div>
+      <div class="stat-sub" id="stat-attention-sub">—</div>
+    </button>
+    <div class="stat-block">
+      <div class="stat-value info" id="stat-executions">—</div>
+      <div class="stat-label" id="stat-exec-lbl">execuções totais</div>
+    </div>
+    <div class="stat-block">
+      <div class="stat-value" id="stat-profiles">—</div>
+      <div class="stat-label" id="stat-profiles-lbl">profiles</div>
+    </div>
+  </div>
+</header>
+
+<div class="controls">
+  <!-- linha 1: busca, visualização e acesso aos filtros -->
+  <div class="controls-row controls-primary">
+    <div class="search-wrap">
+      <label class="visually-hidden" for="search-input" id="search-label">Buscar jobs</label>
+      <span class="search-icon" aria-hidden="true">⌕</span>
+      <input id="search-input" type="search" autocomplete="off" spellcheck="false"
+             placeholder="Buscar nome, prompt, skill, entrega  ( / )">
+      <button type="button" class="search-clear" id="search-clear" onclick="clearSearch()" hidden>✕</button>
+    </div>
+
+    <button type="button" class="filters-toggle" id="filters-toggle"
+            onclick="toggleFiltersDrawer()" aria-expanded="false" aria-controls="controls-filters">
+      <span id="filters-toggle-label">Filtros</span>
+      <span class="filters-badge" id="filters-badge" hidden>0</span>
+    </button>
+
+    <div class="filter-group" id="view-mode">
+      <button class="filter-btn view-toggle active" data-view="cards">Cards</button>
+      <button class="filter-btn view-toggle" data-view="kanban">Kanban</button>
+      <button class="filter-btn view-toggle" data-view="list">Lista</button>
+    </div>
+
+    <div class="spacer"></div>
+    <button type="button" class="filter-reset" id="filter-reset" onclick="resetFilters()" hidden>Limpar filtros</button>
+    <span id="job-count" aria-live="polite">—</span>
+  </div>
+
+  <!-- linha 2: filtros; vira gaveta em telas estreitas -->
+  <div class="controls-row controls-filters" id="controls-filters">
+    <div class="control-cluster">
+      <span class="ctrl-label" id="status-label">Status</span>
+      <div class="filter-group" id="filter-status">
+        <button class="filter-btn" data-filter="all">Todos</button>
+        <button class="filter-btn active" data-filter="active">Ativos</button>
+        <button class="filter-btn" data-filter="paused">Pausados</button>
+      </div>
+    </div>
+
+    <div class="control-cluster">
+      <span class="ctrl-label" id="health-label">Saúde</span>
+      <div class="filter-group" id="filter-health">
+        <button class="filter-btn active" data-health="all">Todos</button>
+        <button class="filter-btn" data-health="attention">Requer atenção</button>
+        <button class="filter-btn" data-health="error">Com erro</button>
+        <button class="filter-btn" data-health="overdue">Atrasados</button>
+        <button class="filter-btn" data-health="never_ran">Nunca rodou</button>
+      </div>
+    </div>
+
+    <div class="control-cluster">
+      <span class="ctrl-label" id="profile-label">Profile</span>
+      <select id="filter-profile" aria-labelledby="profile-label" autocomplete="off">
+        <option value="all" selected>Todos</option>
+      </select>
+    </div>
+  </div>
+
+  <!-- linha 3: opções da visualização atual -->
+  <div class="controls-row controls-options">
+    <div class="control-cluster" id="kanban-dimension-wrap">
+      <span class="ctrl-label" id="kanban-dimension-label">Colunas</span>
+      <select id="kanban-dimension">
+        <option value="profile" selected>Profile</option>
+        <option value="status">Status</option>
+        <option value="deliver">Entrega</option>
+        <option value="agent">Agente</option>
+        <option value="next_window">Próxima janela</option>
+      </select>
+    </div>
+
+    <div class="control-cluster" id="density-wrap">
+      <span class="ctrl-label" id="density-label">Densidade</span>
+      <select id="density-select">
+        <option value="full" selected>Completa</option>
+        <option value="compact">Compacta</option>
+      </select>
+    </div>
+
+    <div class="control-cluster" id="sort-wrap">
+      <span class="ctrl-label" id="sort-label">Ordenar</span>
+      <select id="sort-select">
+        <option value="next_run">Próximo run</option>
+        <option value="last_run">Último run</option>
+        <option value="name">Nome</option>
+        <option value="executions">Execuções</option>
+        <option value="profile">Profile</option>
+      </select>
+    </div>
+  </div>
+</div>
+
+<main>
+  <section id="error-banner" class="error-banner" role="alert" aria-live="assertive">
+    <div class="error-banner-head">
+      <div>
+        <div id="error-banner-title" class="error-banner-title">Falha ao atualizar o dashboard</div>
+        <ul id="error-banner-details" class="error-banner-details"></ul>
+      </div>
+      <div class="error-banner-actions">
+        <button class="error-banner-btn" onclick="manualRefresh()">Tentar novamente</button>
+        <button class="error-banner-btn" onclick="dismissPersistentIssues()">Fechar</button>
+      </div>
+    </div>
+  </section>
+  <section id="attention-panel" class="attention-panel" aria-labelledby="attention-title" aria-live="polite">
+    <div class="attention-head">
+      <div class="attention-title-wrap">
+        <h2 class="attention-title" id="attention-title">Jobs que requerem atenção</h2>
+        <span class="attention-count" id="attention-count">0</span>
+      </div>
+      <button type="button" class="attention-toggle" id="attention-toggle"
+              onclick="toggleAttentionPanel()" aria-expanded="true" aria-controls="attention-list">Ocultar</button>
+    </div>
+    <ul class="attention-list" id="attention-list"></ul>
+  </section>
+  <div id="loading">Carregando...</div>
+  <div id="grid" style="display:none"></div>
+  <div id="empty-state">
+    <h3>Nenhum job encontrado</h3>
+    <p>Ajuste os filtros ou crie um cron job via chat.</p>
+  </div>
+</main>
+<div id="prompt-tooltip" class="prompt-tooltip">
+  <div class="prompt-tooltip-title">Prompt completo</div>
+  <pre id="prompt-tooltip-content"></pre>
+</div>
+
+<div id="modal-backdrop" class="modal-backdrop" onclick="closeAllModals()"></div>
+<aside id="edit-modal" class="edit-modal" role="dialog" aria-modal="true" aria-hidden="true" aria-labelledby="modal-title">
+  <div class="modal-header">
+    <div>
+      <h2 class="modal-title" id="modal-title">Editar job</h2>
+      <div class="modal-subtitle" id="modal-subtitle">—</div>
+    </div>
+    <button class="modal-btn" onclick="closeEditModal()">Fechar</button>
+  </div>
+  <div class="modal-body">
+    <div class="modal-field">
+      <label>Nome</label>
+      <input id="edit-name" placeholder="nome-do-job">
+      <div class="modal-help">Renomeia o job no painel e no scheduler. ID continua igual.</div>
+    </div>
+    <div class="modal-field">
+      <label>Schedule</label>
+      <input id="edit-schedule" placeholder="0 8 * * 1-5 ou every 2h">
+    </div>
+    <div class="modal-field">
+      <label>Prompt</label>
+      <textarea id="edit-prompt" spellcheck="false" placeholder="Texto que o agente recebe quando o cron roda. Em jobs no-agent pode ficar vazio."></textarea>
+      <div class="modal-help">Aqui você altera a instrução do job. Se só quiser mudar horário, entrega, skills ou script, não mexa neste campo.</div>
+    </div>
+
+    <div class="modal-grid">
+      <div class="modal-field">
+        <label>Entrega</label>
+        <input id="edit-deliver" placeholder="origin, local, telegram, discord:...">
+      </div>
+      <div class="modal-field">
+        <label>Script</label>
+        <input id="edit-script" placeholder="caminho relativo/absoluto do script">
+      </div>
+      <div class="modal-field">
+        <label>Skills</label>
+        <input id="edit-skills" type="hidden">
+        <div id="skills-picker" class="multi-select">
+          <button type="button" class="multi-select-button" onclick="toggleSkillsPicker(event)">
+            <span id="skills-picker-label">Carregando skills...</span>
+            <span class="multi-select-caret">▾</span>
+          </button>
+          <div class="skill-menu" onclick="event.stopPropagation()">
+            <input id="skill-search" class="skill-search" placeholder="filtrar skills disponíveis..." oninput="renderSkillOptions()">
+            <div id="skill-options" class="skill-options"></div>
+            <div class="skill-picker-actions">
+              <button type="button" class="skill-mini-btn" onclick="clearSelectedSkills()">Limpar</button>
+              <button type="button" class="skill-mini-btn" onclick="closeSkillsPicker()">Fechar</button>
+            </div>
+          </div>
+        </div>
+        <div class="modal-help">Mostra as skills habilitadas no profile deste job. Multi-seleção sem vírgula manual, porque sofrer digitando nome de skill é atraso civilizatório.</div>
+      </div>
+      <div class="modal-field">
+        <label>Toolsets</label>
+        <input id="edit-toolsets" placeholder="web, terminal, file">
+      </div>
+      <div class="modal-field">
+        <label>Modelo</label>
+        <input id="edit-model-name" placeholder="anthropic/claude-sonnet-4">
+      </div>
+      <div class="modal-field">
+        <label>Provider</label>
+        <input id="edit-model-provider" placeholder="openrouter, anthropic, custom:nome">
+      </div>
+      <div class="modal-field">
+        <label>Base URL</label>
+        <input id="edit-base-url" placeholder="https://api.exemplo.com/v1">
+      </div>
+    </div>
+
+    <div class="modal-field">
+      <label>Contexto de outros jobs</label>
+      <input id="edit-context-from" placeholder="job_id_1, job_id_2">
+      <div class="modal-help">IDs separados por vírgula. Deixe vazio para remover.</div>
+    </div>
+
+    <label class="modal-check-row">
+      <input id="edit-no-agent" type="checkbox">
+      Rodar como no-agent
+    </label>
+    <div class="modal-help">No-agent exige script configurado. Se ativar sem script, o preview bloqueia. Sim, até o botão tem bom senso.</div>
+
+    <div class="modal-field">
+      <label>Diff / validação</label>
+      <pre id="edit-diff" class="diff-box"></pre>
+      <div class="modal-help">Clique em “Preview diff” para ver exatamente o que vai mudar antes de salvar.</div>
+    </div>
+  </div>
+  <div class="modal-actions">
+    <button class="modal-btn" onclick="previewEdit(event)">Preview diff</button>
+    <button class="modal-btn primary" onclick="saveEdit(event)">Salvar alteração</button>
+  </div>
+</aside>
+
+<aside id="rollback-modal" class="edit-modal" role="dialog" aria-modal="true" aria-hidden="true" aria-labelledby="rollback-title">
+  <div class="modal-header">
+    <div>
+      <h2 class="modal-title" id="rollback-title">Backups &amp; rollback</h2>
+      <div class="modal-subtitle" id="rollback-subtitle">Restaura o jobs.json inteiro de um profile</div>
+    </div>
+    <button class="modal-btn" onclick="closeRollbackModal()">Fechar</button>
+  </div>
+  <div class="modal-body">
+    <div class="modal-grid">
+      <div class="modal-field">
+        <label for="rollback-profile" id="rollback-profile-label">Profile</label>
+        <select id="rollback-profile"></select>
+      </div>
+      <div class="modal-field">
+        <label>&nbsp;</label>
+        <button class="modal-btn" onclick="loadBackups()">Atualizar lista</button>
+      </div>
+    </div>
+    <div class="modal-help">Rollback troca o arquivo inteiro do profile. Antes de restaurar, o estado atual também vira backup. Cinto e suspensório, versão JSON.</div>
+    <div id="backup-list" class="backup-list"></div>
+  </div>
+</aside>
+<aside id="delete-confirm-modal" class="edit-modal" role="dialog" aria-modal="true" aria-hidden="true" aria-labelledby="delete-confirm-title">
+  <div class="modal-header">
+    <div>
+      <h2 class="modal-title" id="delete-confirm-title">Confirmar exclusão</h2>
+      <div class="modal-subtitle" id="delete-confirm-subtitle">—</div>
+    </div>
+    <button class="modal-btn" onclick="closeDeleteConfirmModal()">Cancelar</button>
+  </div>
+  <div class="modal-body">
+    <div class="modal-help">Backup será criado antes da exclusão. Você pode restaurar depois via <strong>Backups & rollback</strong>.</div>
+  </div>
+  <div class="modal-actions">
+    <button class="modal-btn" onclick="closeDeleteConfirmModal()">Cancelar</button>
+    <button class="modal-btn primary" onclick="confirmDeleteJob()">Excluir</button>
+  </div>
+</aside>
+<aside id="confirm-modal" class="edit-modal" role="dialog" aria-modal="true" aria-hidden="true" aria-labelledby="confirm-title">
+  <div class="modal-header">
+    <div>
+      <h2 class="modal-title" id="confirm-title">Confirmar ação</h2>
+      <div class="modal-subtitle" id="confirm-subtitle">—</div>
+    </div>
+    <button class="modal-btn" id="confirm-header-cancel" onclick="closeConfirmModal()">Cancelar</button>
+  </div>
+  <div class="modal-body">
+    <div class="modal-help" id="confirm-help"></div>
+    <div id="confirm-fields"></div>
+  </div>
+  <div class="modal-actions">
+    <button class="modal-btn" id="confirm-footer-cancel" onclick="closeConfirmModal()">Cancelar</button>
+    <button class="modal-btn primary" id="confirm-primary" onclick="executeConfirm()">Confirmar</button>
+  </div>
+</aside>
+<div id="toast" class="toast" role="status" aria-live="polite" aria-atomic="true"></div>
+<div id="kanban-save-bar" class="kanban-save-bar">
+  <span class="kanban-save-meta" id="kanban-save-meta">0 alterações pendentes</span>
+  <button class="kanban-review-btn" id="kanban-review-btn" onclick="reviewKanbanEdits()">Revisar</button>
+  <button class="kanban-discard-btn" id="kanban-discard-btn" onclick="discardKanbanEdits()">Descartar</button>
+  <button class="kanban-save-btn" id="kanban-save-btn" onclick="saveKanbanEdits()">Salvar edição</button>
+</div>
+
+<script src="/static/dashboard.js" defer></script>
+</body>
+</html>

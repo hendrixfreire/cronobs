@@ -3,12 +3,14 @@ import time
 import unittest
 
 import server
+import runner
+import storage
 
 
 class ProfileLocksTest(unittest.TestCase):
     def setUp(self):
-        with server.PROFILE_LOCKS_GUARD:
-            server.PROFILE_LOCKS.clear()
+        with storage.PROFILE_LOCKS_GUARD:
+            storage.PROFILE_LOCKS.clear()
 
     def test_serializes_same_profile(self):
         first_entered = threading.Event()
@@ -16,12 +18,12 @@ class ProfileLocksTest(unittest.TestCase):
         second_entered = threading.Event()
 
         def first_worker():
-            with server.profile_locks("default"):
+            with storage.profile_locks("default"):
                 first_entered.set()
                 release_first.wait(timeout=2)
 
         def second_worker():
-            with server.profile_locks("default"):
+            with storage.profile_locks("default"):
                 second_entered.set()
 
         first = threading.Thread(target=first_worker)
@@ -42,12 +44,12 @@ class ProfileLocksTest(unittest.TestCase):
         second_entered = threading.Event()
 
         def first_worker():
-            with server.profile_locks("analista"):
+            with storage.profile_locks("analista"):
                 first_entered.set()
                 release_first.wait(timeout=2)
 
         def second_worker():
-            with server.profile_locks("engenheiro"):
+            with storage.profile_locks("engenheiro"):
                 second_entered.set()
 
         first = threading.Thread(target=first_worker)
@@ -64,13 +66,13 @@ class ProfileLocksTest(unittest.TestCase):
 
 class BackgroundOperationTest(unittest.TestCase):
     def setUp(self):
-        with server.OPERATIONS_GUARD:
-            server.OPERATIONS.clear()
+        with runner.OPERATIONS_GUARD:
+            runner.OPERATIONS.clear()
 
     def wait_for_terminal_state(self, operation_id):
         deadline = time.monotonic() + 2
         while time.monotonic() < deadline:
-            operation = server.get_operation(operation_id)
+            operation = runner.get_operation(operation_id)
             if operation["status"] in ("completed", "failed"):
                 return operation
             time.sleep(0.01)
@@ -80,15 +82,15 @@ class BackgroundOperationTest(unittest.TestCase):
         started = threading.Event()
         release = threading.Event()
 
-        def runner():
+        def job_runner():
             started.set()
             release.wait(timeout=2)
             return {"ok": True, "stdout": "done"}
 
-        created = server.start_background_operation("test", "default", "job-1", runner)
+        created = runner.start_background_operation("test", "default", "job-1", job_runner)
         self.assertIn(created["status"], ("queued", "running"))
         self.assertTrue(started.wait(timeout=1))
-        self.assertEqual(server.get_operation(created["id"])["status"], "running")
+        self.assertEqual(runner.get_operation(created["id"])["status"], "running")
 
         release.set()
         finished = self.wait_for_terminal_state(created["id"])
@@ -98,7 +100,7 @@ class BackgroundOperationTest(unittest.TestCase):
         self.assertIsNotNone(finished["finished_at"])
 
     def test_failed_command_becomes_failed_operation(self):
-        created = server.start_background_operation(
+        created = runner.start_background_operation(
             "test",
             "default",
             "job-2",
@@ -110,10 +112,10 @@ class BackgroundOperationTest(unittest.TestCase):
         self.assertEqual(finished["error"], "command failed")
 
     def test_exception_becomes_failed_operation(self):
-        def runner():
+        def job_runner():
             raise RuntimeError("unexpected failure")
 
-        created = server.start_background_operation("test", "default", "job-3", runner)
+        created = runner.start_background_operation("test", "default", "job-3", job_runner)
         finished = self.wait_for_terminal_state(created["id"])
 
         self.assertEqual(finished["status"], "failed")

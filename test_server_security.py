@@ -4,6 +4,8 @@ import threading
 import unittest
 
 import server
+import domain
+import runner
 
 
 class SecurityHelpersTest(unittest.TestCase):
@@ -112,8 +114,8 @@ class SecurityHTTPTest(unittest.TestCase):
         self.assertNotIn("Access-Control-Allow-Origin", response_headers)
 
     def test_run_endpoint_returns_accepted_operation(self):
-        original = server.start_job_run
-        server.start_job_run = lambda profile, job_id: {
+        original = runner.start_job_run
+        runner.start_job_run = lambda profile, job_id: {
             "id": "operation-test",
             "kind": "job_run",
             "profile": profile,
@@ -127,7 +129,7 @@ class SecurityHTTPTest(unittest.TestCase):
                 "POST", "/api/job/run", headers=headers, body={"profile": "default", "id": "job-1"}
             )
         finally:
-            server.start_job_run = original
+            runner.start_job_run = original
 
         payload = json.loads(body)
         self.assertEqual(status, 202)
@@ -140,19 +142,19 @@ class SecurityHTTPTest(unittest.TestCase):
             "profile": "default",
             "job_id": "job-1",
             "status": "running",
-            "created_at": server.now_iso(),
-            "started_at": server.now_iso(),
+            "created_at": domain.now_iso(),
+            "started_at": domain.now_iso(),
             "finished_at": None,
             "result": None,
             "error": None,
         }
-        with server.OPERATIONS_GUARD:
-            server.OPERATIONS[operation["id"]] = operation
+        with runner.OPERATIONS_GUARD:
+            runner.OPERATIONS[operation["id"]] = operation
         try:
             status, _, body = self.request("GET", f"/api/operations/{operation['id']}")
         finally:
-            with server.OPERATIONS_GUARD:
-                server.OPERATIONS.pop(operation["id"], None)
+            with runner.OPERATIONS_GUARD:
+                runner.OPERATIONS.pop(operation["id"], None)
 
         payload = json.loads(body)
         self.assertEqual(status, 200)

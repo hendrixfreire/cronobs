@@ -1,5 +1,4 @@
+# Artefatos de runtime, não versionar
 __pycache__/
-*.pyc
-*.pyo
-.DS_Store
-*.pid
+*.py[cod]
+cronobs.pid

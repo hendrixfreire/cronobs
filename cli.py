@@ -13,7 +13,8 @@ from pathlib import Path
 
 PLUGIN_DIR = Path(__file__).resolve().parent
 SERVER_MODULE = PLUGIN_DIR / "server.py"
-PID_FILE = Path.home() / ".hermes" / "cronobs.pid"
+HERMES_HOME = Path.home() / ".hermes"
+PID_FILE = PLUGIN_DIR / "cronobs.pid"
 DEFAULT_PORT = 8700
 DEFAULT_HOST = "127.0.0.1"
 

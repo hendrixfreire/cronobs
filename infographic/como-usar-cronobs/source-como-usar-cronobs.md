@@ -1,0 +1,26 @@
+# Fonte — Cronobs
+
+- Cronobs é um “dashboard administrativo de cron jobs do Hermes”.
+- O dashboard “visualiza, edita, pausa, executa, duplica, move e restaura jobs de todos os profiles via interface web local”.
+- O servidor local usa, por padrão, `127.0.0.1` e a porta `8700`.
+- Para iniciar: `hermes cronobs start`.
+- Para verificar o estado: `hermes cronobs status`.
+- Para encerrar: `hermes cronobs stop`.
+- `hermes cronobs` sem subcomando inicia o dashboard.
+- `hermes cronobs start --no-browser` não abre o navegador automaticamente.
+- `hermes cronobs start --foreground` roda em foreground e bloqueia o terminal.
+- O slash command `/cronobs` mostra o status do Cron Observatory.
+- O Cronobs carrega jobs do profile `default` e dos profiles em `~/.hermes/profiles`.
+- A tela oferece as visualizações “Cards”, “Kanban” e “Lista”.
+- A tela permite filtrar jobs por “Todos”, “Ativos”, “Pausados” e profile.
+- A saúde de um job pode indicar: falha de execução, falha de entrega, atraso, ausência de próxima execução e nunca executado.
+- Ao editar, o Cronobs mostra “Preview diff”.
+- O formulário de edição inclui: nome, schedule, prompt, entrega, script, skills, toolsets, modelo, provider, Base URL e contexto de outros jobs.
+- O schedule aceita expressão cron de 5 campos, por exemplo `0 8 * * 1-5`, ou intervalo, por exemplo `every 2h` e `30m`.
+- Rodar um job agora pode consumir créditos/tokens e enviar mensagem no canal configurado.
+- Uma cópia é criada pausada e com histórico zerado.
+- Antes de salvar alterações, excluir ou restaurar, o Cronobs cria backup.
+- Mover um job cria backups nos dois profiles.
+- Restaurar restaura o `jobs.json` inteiro de um profile; o `jobs.json` atual é salvo como backup antes.
+- O rollback exige digitar `RESTAURAR` para confirmar.
+- O Cronobs mantém o servidor local restrito a `127.0.0.1`, `localhost` e `::1`.
